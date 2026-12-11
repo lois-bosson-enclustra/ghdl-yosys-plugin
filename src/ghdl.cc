@@ -22,6 +22,10 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
+#include <algorithm>
+#include <memory>
+#include <vector>
 
 #define TO_STR(design, id) design->twines().str(id)
 
@@ -427,6 +431,278 @@ static void add_attributes_from_instance(Design *design, RTLIL::AttrObject &obj,
 	add_attributes_chain(design, obj, get_instance_first_attribute (inst));
 }
 
+//  Name of the attribute created by ghdl (--emit-layout) to describe how a
+//  record or an array is packed in a net.
+//
+//    layout = width | record | array ;
+//    record = "{" , field , { ";" , field } , "}" ;
+//    field  = name , ":" , offset , "=" , layout ;
+//    array  = "[" , left , ( "to" | "downto" ) , right , "," , layout , "]" ;
+//
+//  ISO 14977 EBNF: quoted text is literal, "," is a concatenation and { } is
+//  a repetition.  width and offset are natural numbers, left and right are
+//  integers.  offset is relative to the record.
+//  Record fields are at the given offsets; the leftmost element of an array
+//  is in the most significant bits.  NAME is either a basic identifier or an
+//  extended identifier (between backslashes, with doubled backslashes).
+#define LAYOUT_ATTRIBUTE "ghdl_layout"
+
+struct Layout {
+	enum Kind { Leaf, Record, Array };
+	struct Field {
+		std::string name;
+		unsigned off;
+		std::unique_ptr<Layout> layout;
+	};
+
+	Kind kind = Leaf;
+	unsigned width = 0;
+	// Record
+	std::vector<Field> fields;
+	// Array
+	int left = 0;
+	int right = 0;
+	bool downto = false;
+	unsigned len = 0;
+	std::unique_ptr<Layout> elem;
+};
+
+struct LayoutParser {
+	const std::string &s;
+	size_t pos = 0;
+
+	explicit LayoutParser(const std::string &str) : s(str) {}
+
+	void skip_spaces() {
+		while (pos < s.size() && s[pos] == ' ')
+			pos++;
+	}
+
+	bool eat(char c) {
+		skip_spaces();
+		if (pos < s.size() && s[pos] == c) {
+			pos++;
+			return true;
+		}
+		return false;
+	}
+
+	bool eat_word(const char *w) {
+		skip_spaces();
+		size_t l = strlen(w);
+		if (s.compare(pos, l, w) == 0) {
+			pos += l;
+			return true;
+		}
+		return false;
+	}
+
+	bool parse_uint(unsigned &v) {
+		skip_spaces();
+		if (pos >= s.size() || s[pos] < '0' || s[pos] > '9')
+			return false;
+		unsigned long r = 0;
+		while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+			r = r * 10 + (s[pos] - '0');
+			if (r > 0xffffffffUL)
+				return false;
+			pos++;
+		}
+		v = r;
+		return true;
+	}
+
+	bool parse_int(int &v) {
+		skip_spaces();
+		bool neg = pos < s.size() && s[pos] == '-';
+		if (neg)
+			pos++;
+		unsigned u;
+		if (!parse_uint(u) || u > 0x7fffffffU)
+			return false;
+		v = neg ? -(int)u : (int)u;
+		return true;
+	}
+
+	bool parse_name(std::string &name) {
+		skip_spaces();
+		name.clear();
+		if (pos < s.size() && s[pos] == '\\') {
+			//  Extended identifier.
+			pos++;
+			while (pos < s.size()) {
+				char c = s[pos++];
+				if (c == '\\') {
+					if (pos < s.size() && s[pos] == '\\')
+						pos++;
+					else
+						return !name.empty();
+				}
+				name += c;
+			}
+			return false;
+		}
+		while (pos < s.size()
+		       && (isalnum((unsigned char)s[pos]) || s[pos] == '_'))
+			name += s[pos++];
+		return !name.empty();
+	}
+
+	std::unique_ptr<Layout> parse() {
+		std::unique_ptr<Layout> res(new Layout);
+		if (eat('{')) {
+			res->kind = Layout::Record;
+			do {
+				Layout::Field f;
+				if (!parse_name(f.name) || !eat(':')
+				    || !parse_uint(f.off) || !eat('='))
+					return nullptr;
+				f.layout = parse();
+				if (!f.layout)
+					return nullptr;
+				res->width = std::max(res->width, f.off + f.layout->width);
+				res->fields.push_back(std::move(f));
+			} while (eat(';'));
+			if (!eat('}'))
+				return nullptr;
+		} else if (eat('[')) {
+			res->kind = Layout::Array;
+			if (!parse_int(res->left))
+				return nullptr;
+			if (eat_word("downto"))
+				res->downto = true;
+			else if (!eat_word("to"))
+				return nullptr;
+			if (!parse_int(res->right) || !eat(','))
+				return nullptr;
+			long l = res->downto ? (long)res->left - res->right
+					     : (long)res->right - res->left;
+			res->len = l >= 0 ? l + 1 : 0;
+			res->elem = parse();
+			if (!res->elem || !eat(']'))
+				return nullptr;
+			res->width = res->len * res->elem->width;
+		} else {
+			if (!parse_uint(res->width))
+				return nullptr;
+		}
+		return res;
+	}
+};
+
+//  Search the layout attribute in ATTR chain.
+static bool find_layout_attribute(Attribute attr, std::string &layout)
+{
+	while (attr.id != 0) {
+		if (strcmp(get_cstr(get_attribute_name(attr)), LAYOUT_ATTRIBUTE) == 0
+		    && get_attribute_type(attr) == Param_Pval_String) {
+			layout = build_attribute_val(attr).decode_string();
+			return true;
+		}
+		attr = get_attribute_next(attr);
+	}
+	return false;
+}
+
+//  hdlname is a list of space-separated names.
+static std::string layout_hdlname(const std::vector<std::string> &path)
+{
+	std::string res;
+	for (const std::string &n : path) {
+		if (!res.empty())
+			res += ' ';
+		for (char c : n)
+			res += (c == ' ' || c == '.') ? '_' : c;
+	}
+	return res;
+}
+
+//  Create wires for the leaves of LAYOUT, aliasing the bits of WIRE starting
+//  at OFF.  NAME and PATH are the name of the wire corresponding to LAYOUT,
+//  as a RTLIL name and as hierarchical path.
+static void add_layout_wires(RTLIL::Module *module, RTLIL::Wire *wire,
+			     const Layout &layout, unsigned off,
+			     const std::string &name,
+			     std::vector<std::string> &path)
+{
+	switch (layout.kind) {
+	case Layout::Leaf: {
+		if (layout.width == 0 || path.empty())
+			return;
+		if (module->wire(name) != nullptr) {
+			log_warning("Cannot create wire %s for the layout of a signal: name already used.\n",
+				    name.c_str());
+			return;
+		}
+		RTLIL::Wire *alias = module->addWire(name, layout.width);
+		alias->set_string_attribute(ID::hdlname, layout_hdlname(path));
+		module->connect(alias, RTLIL::SigSpec(wire, off, layout.width));
+		break;
+	}
+	case Layout::Record:
+		for (const Layout::Field &f : layout.fields) {
+			path.push_back(f.name);
+			add_layout_wires(module, wire, *f.layout, off + f.off,
+					 name + '.' + f.name, path);
+			path.pop_back();
+		}
+		break;
+	case Layout::Array:
+		for (unsigned i = 0; i < layout.len; i++) {
+			int idx = layout.downto ? layout.left - (int)i : layout.left + (int)i;
+			std::string sfx = '[' + std::to_string(idx) + ']';
+			std::string prev = path.back();
+			path.back() += sfx;
+			add_layout_wires(module, wire, *layout.elem,
+					 off + (layout.len - 1 - i) * layout.elem->width,
+					 name + sfx, path);
+			path.back() = prev;
+		}
+		break;
+	}
+}
+
+//  If ATTRS has a layout attribute, create the wires for the leaves of the
+//  layout, so that composite signals can be seen with their structure.
+//  WIRE is the wire for the signal or the port, whose name is IDENT.
+static void import_layout(RTLIL::Module *module, RTLIL::Wire *wire, Attribute attrs, const std::string &wire_name)
+{
+	//  Only for public names (without the leading backslash).
+	if (wire_name.empty() || wire_name[0] != '\\')
+		return;
+	const std::string ident = wire_name.substr(1);
+
+	std::string str;
+	if (!find_layout_attribute(attrs, str))
+		return;
+
+	LayoutParser parser(str);
+	std::unique_ptr<Layout> layout = parser.parse();
+	parser.skip_spaces();
+	if (!layout || parser.pos != str.size()) {
+		log_warning("Cannot parse layout of %s: %s\n", ident.c_str(), str.c_str());
+		return;
+	}
+	if (layout->width != (unsigned)wire->width) {
+		log_warning("Layout of %s doesn't match its width (%u vs %d): %s\n",
+			    ident.c_str(), layout->width, wire->width, str.c_str());
+		return;
+	}
+
+	//  The path is the name of the signal, split on the hierarchy.
+	std::vector<std::string> path;
+	size_t start = 0;
+	while (true) {
+		size_t dot = ident.find('.', start);
+		path.push_back(ident.substr(start, dot - start));
+		if (dot == std::string::npos)
+			break;
+		start = dot + 1;
+	}
+	wire->set_string_attribute(ID::hdlname, layout_hdlname(path));
+	add_layout_wires(module, wire, *layout, 0, '\\' + ident, path);
+}
+
 //  Extract the polarity from net N (output of an edge gate).
 static RTLIL::State extract_clk_pol(Net n)
 {
@@ -748,6 +1024,7 @@ static RTLIL::Module *import_module(RTLIL::Design *design, GhdlSynth::Module m)
 		wire->width = get_width(port);
 		set_src(net_map, port, wire);
                 add_attributes_chain(design, *wire, get_input_port_first_attribute(m, idx));
+		import_layout(module, wire, get_input_port_first_attribute(m, idx), to_str(get_input_name(m, idx)));
 	}
 
 	Port_Idx nbr_outputs = get_nbr_outputs(m);
@@ -849,6 +1126,8 @@ static RTLIL::Module *import_module(RTLIL::Design *design, GhdlSynth::Module m)
 
 			//  Attributes
 			add_attributes_from_instance(design, *wire, inst);
+
+			import_layout(module, wire, get_instance_first_attribute(inst), to_str(iname));
 			break;
 		}
 		case Id_Output:
@@ -1246,6 +1525,7 @@ static RTLIL::Module *import_module(RTLIL::Design *design, GhdlSynth::Module m)
 		wire->port_output = true;
 		wire->width = get_width(output_out);
 		add_attributes_chain(design, *wire, get_output_port_first_attribute(m, idx));
+		import_layout(module, wire, get_output_port_first_attribute(m, idx), to_str(get_output_name(m, idx)));
 
 		module->connect(wire, get_src(net_map, output_out));
 
@@ -1440,6 +1720,12 @@ struct GhdlPass : public Pass {
 		log("\n");
 		log("    --rename-map <file>\n");
 		log("        like --rename but also write a JSON map file\n");
+		log("\n");
+		log("    --emit-layout\n");
+		log("        create wires for the fields of records and the elements of\n");
+		log("        arrays (named with the hdlname attribute), so that traces\n");
+		log("        show the structure of composite signals and ports.\n");
+		log("        Requires a GHDL supporting --emit-layout.\n");
 	}
 #ifdef YOSYS_ENABLE_GHDL
 	virtual void execute(std::vector<std::string> args, RTLIL::Design *design)

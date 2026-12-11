@@ -1,0 +1,19 @@
+[tasks]
+smtbmc
+sim
+
+[options]
+mode bmc
+depth 4
+expect fail
+sim: vcd_sim on
+
+[engines]
+smtbmc z3
+
+[script]
+ghdl --std=08 --emit-layout trace.vhd -e trace
+prep -top trace
+
+[files]
+trace.vhd
